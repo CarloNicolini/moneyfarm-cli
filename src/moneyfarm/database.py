@@ -5,6 +5,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Optional
 import os
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -18,7 +21,7 @@ class DatabaseManager:
     """Manages database operations for Yahoo Finance data."""
 
     def __init__(self, db_path: str):
-        """Initialize database manager with path to SQLite database."""
+        """Initialize database manager."""
         self.db_path = db_path
         self._init_db()
 
@@ -66,17 +69,37 @@ class DatabaseManager:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.executescript("""
-                -- Main ISIN-Ticker mapping table
-                CREATE TABLE IF NOT EXISTS isin_ticker_mapping (
+                -- Main ISIN-RIC mapping table
+                CREATE TABLE IF NOT EXISTS isin_ric_mapping (
                     isin TEXT PRIMARY KEY,
-                    ticker TEXT NOT NULL,
-                    name TEXT,
+                    ric TEXT NOT NULL UNIQUE,
                     last_updated TIMESTAMP
                 );
 
-                -- Additional ISIN metadata
+                -- History metadata table
+                CREATE TABLE IF NOT EXISTS history_metadata (
+                    isin TEXT PRIMARY KEY,
+                    currency TEXT,
+                    symbol TEXT,
+                    exchange_name TEXT,
+                    full_exchange_name TEXT,
+                    instrument_type TEXT,
+                    gmt_offset INTEGER,
+                    timezone TEXT,
+                    exchange_timezone_name TEXT,
+                    long_name TEXT,
+                    short_name TEXT,
+                    sector TEXT,
+                    last_updated TIMESTAMP,
+                    FOREIGN KEY (isin) REFERENCES isin_ric_mapping(isin)
+                        ON DELETE CASCADE
+                        ON UPDATE CASCADE
+                );
+
+                -- ISIN metadata table
                 CREATE TABLE IF NOT EXISTS isin_metadata (
                     isin TEXT PRIMARY KEY,
+                    name TEXT,
                     lipper_classification TEXT,
                     instrument_type TEXT,
                     domicile TEXT,
@@ -85,130 +108,171 @@ class DatabaseManager:
                     exchange TEXT,
                     exchange_inav TEXT,
                     last_updated TIMESTAMP,
-                    FOREIGN KEY (isin) REFERENCES isin_ticker_mapping(isin)
+                    FOREIGN KEY (isin) REFERENCES isin_ric_mapping(isin)
+                        ON DELETE CASCADE
+                        ON UPDATE CASCADE
                 );
 
-                CREATE TABLE IF NOT EXISTS isin_ticker_map (
-                    isin TEXT PRIMARY KEY,
-                    ticker TEXT NOT NULL,
-                    last_updated TIMESTAMP
-                );
-                
-                CREATE TABLE IF NOT EXISTS tickers (
-                    isin TEXT PRIMARY KEY,
-                    ticker TEXT NOT NULL,
-                    name TEXT,
-                    exchange TEXT,
-                    currency TEXT,
-                    last_updated TIMESTAMP
-                );
-                
-                CREATE TABLE IF NOT EXISTS sectors (
-                    ticker TEXT PRIMARY KEY,
-                    sector TEXT,
-                    country TEXT,
-                    last_updated TIMESTAMP,
-                    FOREIGN KEY (ticker) REFERENCES tickers(ticker)
-                );
-                
+                -- Price history table
                 CREATE TABLE IF NOT EXISTS history (
-                    ticker TEXT,
+                    isin TEXT,
                     date DATE,
                     open REAL,
                     high REAL,
                     low REAL,
                     close REAL,
                     volume INTEGER,
-                    adjClose REAL,
+                    adj_close REAL,
                     dividends REAL,
-                    stockSplits REAL,
-                    capitalGains REAL,
-                    PRIMARY KEY (ticker, date),
-                    FOREIGN KEY (ticker) REFERENCES tickers(ticker)
+                    stock_splits REAL,
+                    capital_gains REAL,
+                    PRIMARY KEY (isin, date),
+                    FOREIGN KEY (isin) REFERENCES isin_ric_mapping(isin)
+                        ON DELETE CASCADE
+                        ON UPDATE CASCADE
                 );
-                
-                CREATE TABLE IF NOT EXISTS asset_info (
-                    ticker TEXT PRIMARY KEY,
-                    quote_type TEXT,
-                    short_name TEXT,
-                    fund_family TEXT,
-                    legal_type TEXT,
-                    nav_price REAL,
-                    total_assets REAL,
-                    yield REAL,
-                    ytd_return REAL,
-                    three_year_return REAL,
-                    five_year_return REAL,
-                    trailing_pe REAL,
-                    trailing_peg_ratio REAL,
-                    fifty_two_week_low REAL,
-                    fifty_two_week_high REAL,
-                    fifty_day_average REAL,
-                    two_hundred_day_average REAL,
-                    avg_volume REAL,
-                    avg_volume_10d REAL,
-                    inception_date TIMESTAMP,
-                    last_updated TIMESTAMP,
-                    FOREIGN KEY (ticker) REFERENCES tickers(ticker)
-                );
-                
-                CREATE TABLE IF NOT EXISTS isin_validations (
-                    isin TEXT,
-                    ticker TEXT,
-                    is_valid BOOLEAN,
-                    validation_message TEXT,
-                    yf_short_name TEXT,
-                    yf_long_name TEXT,
-                    last_validated TIMESTAMP,
-                    PRIMARY KEY (isin, ticker),
-                    FOREIGN KEY (isin) REFERENCES tickers(isin),
-                    FOREIGN KEY (ticker) REFERENCES tickers(ticker)
-                );
+
+                -- Create indexes for better query performance
+                CREATE INDEX IF NOT EXISTS idx_history_date ON history(date);
+                CREATE INDEX IF NOT EXISTS idx_history_isin_date ON history(isin, date);
+                CREATE INDEX IF NOT EXISTS idx_metadata_last_updated ON isin_metadata(last_updated);
             """)
             conn.commit()
 
-    def update_ticker(self, isin: str, ticker_data: dict):
-        """Update ticker information in database."""
+    @staticmethod
+    def validate_mapping_file(file_path: str) -> tuple[bool, str]:
+        """
+        Validate the mapping file format.
+        
+        Args:
+            file_path: Path to the CSV file
+            
+        Returns:
+            tuple[bool, str]: (is_valid, message)
+        """
+        try:
+            if not os.path.exists(file_path):
+                return False, f"File not found: {file_path}"
+                
+            # More robust CSV reading
+            df = pd.read_json(file_path)
+            
+            # Check required columns
+            required_columns = {'ISIN', 'RIC'}
+            missing_columns = required_columns - set(df.columns)
+            
+            if missing_columns:
+                return False, f"Missing required columns: {missing_columns}"
+                
+            # Check for empty values in required columns
+            for col in required_columns:
+                if df[col].isna().any():
+                    return False, f"Column {col} contains empty values"
+                    
+            # Check for duplicates in ISIN (primary key)
+            if df['ISIN'].duplicated().any():
+                return False, "Duplicate ISIN values found"
+                
+            return True, f"Valid mapping file with {len(df)} entries"
+            
+        except Exception as e:
+            return False, f"Error validating file: {str(e)}\nTry checking the CSV file for inconsistent delimiters or unescaped commas"
+
+    def load_isin_mapping(self, file_path: str) -> tuple[bool, str]:
+        """
+        Load ISIN-RIC mapping from CSV file.
+        
+        Args:
+            file_path: Path to the CSV file
+            
+        Returns:
+            tuple[bool, str]: (success, message)
+        """
+        try:
+            # Validate file first
+            is_valid, message = self.validate_mapping_file(file_path)
+            if not is_valid:
+                return False, message
+            
+            # Read and process the file
+            df = pd.read_json(file_path)
+            
+            with self.get_connection() as conn:
+                # Create simple ISIN-RIC mapping
+                mapping_df = df[['ISIN', 'RIC']].copy()
+                mapping_df.columns = ['isin', 'ric']
+                
+                # Create metadata DataFrame with all other columns
+                metadata_cols = [col for col in df.columns if col not in ['RIC']]
+                metadata_df = df[metadata_cols].copy()
+                metadata_df.columns = [col.lower().replace(' ', '_') for col in metadata_df.columns]
+                metadata_df['last_updated'] = datetime.now()
+                
+                # Insert data using pandas to_sql
+                mapping_df.to_sql('isin_ric_mapping', conn, if_exists='replace', index=False)
+                metadata_df.to_sql('isin_metadata', conn, if_exists='replace', index=False)
+                
+                conn.commit()
+                
+            return True, f"Successfully loaded {len(df)} mappings"
+            
+        except Exception as e:
+            raise e
+            return False, f"Error loading mapping: {str(e)}"
+
+    def get_ric_from_isin(self, isin: str) -> Optional[str]:
+        """Get RIC for a given ISIN."""
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT ric FROM isin_ric_mapping WHERE isin = ?",
+                (isin,)
+            )
+            result = cursor.fetchone()
+            return result[0] if result else None
+
+    def get_metadata_for_isin(self, isin: str) -> Optional[dict]:
+        """Get all metadata for a given ISIN."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """
-                INSERT OR REPLACE INTO tickers 
-                (isin, ticker, name, exchange, currency, last_updated)
-                VALUES (?, ?, ?, ?, ?, ?)
-            """,
-                (
-                    isin,
-                    ticker_data["ticker"],
-                    ticker_data.get("name"),
-                    ticker_data.get("exchange"),
-                    ticker_data.get("currency"),
-                    datetime.now(),
-                ),
+                SELECT m.*, r.ric 
+                FROM isin_metadata m 
+                JOIN isin_ric_mapping r ON m.isin = r.isin 
+                WHERE m.isin = ?
+                """,
+                (isin,)
             )
-            conn.commit()
+            columns = [description[0] for description in cursor.description]
+            result = cursor.fetchone()
+            
+            if result:
+                return dict(zip(columns, result))
+            return None
 
-    def update_sector(self, ticker_data: dict):
-        """Update sector information in database."""
+    def get_mapping_stats(self) -> dict:
+        """Get statistics about the mapping tables."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute(
-                """
-                INSERT OR REPLACE INTO sectors
-                (ticker, sector, country, last_updated)
-                VALUES (?, ?, ?, ?)
-            """,
-                (
-                    ticker_data["ticker"],
-                    ticker_data.get("sector"),
-                    ticker_data.get("country"),
-                    datetime.now(),
-                ),
-            )
-            conn.commit()
+            cursor.execute("SELECT COUNT(*) FROM isin_ric_mapping")
+            mapping_count = cursor.fetchone()[0]
+            
+            cursor.execute("SELECT COUNT(*) FROM isin_metadata")
+            metadata_count = cursor.fetchone()[0]
+            
+            cursor.execute("SELECT MAX(last_updated) FROM isin_metadata")
+            last_updated = cursor.fetchone()[0]
+            
+            return {
+                'mapping_count': mapping_count,
+                'metadata_count': metadata_count,
+                'last_updated': last_updated
+            }
 
-    def update_history(self, ticker: str, history_df: pd.DataFrame):
-        """Update history in database."""
+
+    def update_history(self, isin: str, history_df: pd.DataFrame):
+        """Update price history in database."""
         if history_df.empty:
             return
 
@@ -219,7 +283,7 @@ class DatabaseManager:
             # Convert DataFrame to records
             records = history_df.apply(
                 lambda row: (
-                    ticker,
+                    isin,
                     row["Date"].strftime("%Y-%m-%d"),
                     row["Open"],
                     row["High"],
@@ -229,7 +293,7 @@ class DatabaseManager:
                     row["Adj Close"],
                     row["Dividends"],
                     row["Stock Splits"],
-                    row["Capital Gains"],
+                    row.get("Capital Gains", 0),  # Default to 0 if not present
                 ),
                 axis=1,
             ).tolist()
@@ -238,21 +302,22 @@ class DatabaseManager:
             cursor.executemany(
                 """
                 INSERT OR REPLACE INTO history
-                (ticker, date, open, high, low, close, volume, adjClose, dividends, stockSplits, capitalGains)
+                (isin, date, open, high, low, close, volume, adj_close, 
+                 dividends, stock_splits, capital_gains)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+                """,
                 records,
             )
             conn.commit()
 
-    def get_cached_ticker(self, isin: str) -> Optional[str]:
-        """Get ticker from cache if available."""
+    def get_cached_ric(self, isin: str) -> Optional[str]:
+        """Get ric from cache if available."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """
-                SELECT ticker 
-                FROM isin_ticker_map 
+                SELECT ric 
+                FROM isin_ric_mapping 
                 WHERE isin = ?
             """,
                 (isin,),
@@ -260,23 +325,23 @@ class DatabaseManager:
             result = cursor.fetchone()
             return result[0] if result else None
 
-    def cache_ticker(self, isin: str, ticker: str):
-        """Cache ISIN to ticker mapping."""
+    def cache_ric(self, isin: str, ric: str):
+        """Cache ISIN to ric mapping."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """
-                INSERT OR REPLACE INTO isin_ticker_map
-                (isin, ticker, last_updated)
+                INSERT OR REPLACE INTO isin_ric_mapping
+                (isin, ric, last_updated)
                 VALUES (?, ?, ?)
             """,
-                (isin, ticker, datetime.now()),
+                (isin, ric, datetime.now()),
             )
             conn.commit()
 
     def get_prices_wide(self, columns: list[str] | str = "close") -> pd.DataFrame:
         """
-        Retrieve price data for all tickers in a wide format DataFrame with multi-index columns.
+        Retrieve price data for all RIC in a wide format DataFrame with multi-index columns.
 
         Args:
             columns: Single column name or list of column names to include
@@ -286,7 +351,7 @@ class DatabaseManager:
 
         Returns:
             pd.DataFrame: DataFrame with dates as index and multi-index columns where:
-                         - First level is the ticker
+                         - First level is the RIC
                          - Second level contains the requested price columns
         """
         # Convert single column to list for consistent handling
@@ -299,7 +364,7 @@ class DatabaseManager:
             # Build query dynamically based on requested columns
             columns_sql = ", ".join(columns)
             query = f"""
-                SELECT date, ticker, {columns_sql}
+                SELECT date, isin, {columns_sql}
                 FROM history
                 ORDER BY date
             """
@@ -307,159 +372,17 @@ class DatabaseManager:
             df = pd.read_sql_query(query, conn, parse_dates=["date"])
 
             # Pivot the DataFrame to wide format with multi-index columns
-            wide_df = df.pivot(index="date", columns="ticker", values=columns)
+            wide_df = df.pivot(index="date", columns="isin", values=columns)
 
             return wide_df
 
-    def get_ticker_mapping(self) -> pd.DataFrame:
+
+    def get_last_history_date(self, isin: str) -> Optional[datetime]:
         """
-        Get a mapping DataFrame containing ticker symbols with their corresponding ISIN,
-        full name, sector, and country information.
-
-        Returns:
-            pd.DataFrame: DataFrame with columns:
-                - ticker: The ticker symbol
-                - isin: The ISIN code
-                - name: Full name of the security
-                - exchange: Exchange where the security is traded
-                - currency: Trading currency
-                - sector: Industry sector of the security
-                - country: Country of domicile
-        """
-        with self.get_connection() as conn:
-            query = """
-                SELECT t.ticker, t.isin, t.name, t.exchange, t.currency,
-                       s.sector, s.country
-                FROM tickers t
-                LEFT JOIN sectors s ON t.ticker = s.ticker
-                ORDER BY t.ticker
-            """
-            df = pd.read_sql_query(query, conn)
-            return df
-
-    def update_asset_info(self, ticker: str, info: dict):
-        """Update detailed asset information in database."""
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-
-            # Convert epoch timestamp to datetime if present
-            inception_date = None
-            if "fundInceptionDate" in info:
-                inception_date = datetime.fromtimestamp(info["fundInceptionDate"])
-
-            cursor.execute(
-                """
-                INSERT OR REPLACE INTO asset_info (
-                    ticker, quote_type, short_name, fund_family, legal_type,
-                    nav_price, total_assets, yield, ytd_return,
-                    three_year_return, five_year_return,
-                    trailing_pe, trailing_peg_ratio,
-                    fifty_two_week_low, fifty_two_week_high,
-                    fifty_day_average, two_hundred_day_average,
-                    avg_volume, avg_volume_10d, inception_date, last_updated
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    ticker,
-                    info.get("quoteType"),
-                    info.get("shortName"),
-                    info.get("fundFamily"),
-                    info.get("legalType"),
-                    info.get("navPrice"),
-                    info.get("totalAssets"),
-                    info.get("yield"),
-                    info.get("ytdReturn"),
-                    info.get("threeYearAverageReturn"),
-                    info.get("fiveYearAverageReturn"),
-                    info.get("trailingPE"),
-                    info.get("trailingPegRatio"),
-                    info.get("fiftyTwoWeekLow"),
-                    info.get("fiftyTwoWeekHigh"),
-                    info.get("fiftyDayAverage"),
-                    info.get("twoHundredDayAverage"),
-                    info.get("averageVolume"),
-                    info.get("averageVolume10days"),
-                    inception_date,
-                    datetime.now(),
-                ),
-            )
-            conn.commit()
-
-    def delete_asset(self, identifier: str, is_isin: bool = True) -> dict:
-        """
-        Delete an asset and all its related data from all tables.
-
-        Args:
-            identifier: ISIN or ticker to delete
-            is_isin: If True, identifier is an ISIN code; if False, it's a ticker
-
-        Returns:
-            dict: Count of rows deleted from each table
-
-        Raises:
-            ValueError: If the asset is not found in the database
-        """
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-
-            # Get the ticker if ISIN provided
-            if is_isin:
-                cursor.execute(
-                    "SELECT ticker FROM tickers WHERE isin = ?", (identifier,)
-                )
-                result = cursor.fetchone()
-                if not result:
-                    raise ValueError(f"No asset found with ISIN: {identifier}")
-                ticker = result[0]
-            else:
-                ticker = identifier
-                cursor.execute("SELECT isin FROM tickers WHERE ticker = ?", (ticker,))
-                result = cursor.fetchone()
-                if not result:
-                    raise ValueError(f"No asset found with ticker: {identifier}")
-
-            # Delete from all tables
-            deletion_counts = {}
-
-            # Delete from history
-            cursor.execute("DELETE FROM history WHERE ticker = ?", (ticker,))
-            deletion_counts["history"] = cursor.rowcount
-
-            # Delete from asset_info
-            cursor.execute("DELETE FROM asset_info WHERE ticker = ?", (ticker,))
-            deletion_counts["asset_info"] = cursor.rowcount
-
-            # Delete from sectors
-            cursor.execute("DELETE FROM sectors WHERE ticker = ?", (ticker,))
-            deletion_counts["sectors"] = cursor.rowcount
-
-            # Delete from isin_ticker_map
-            if is_isin:
-                cursor.execute(
-                    "DELETE FROM isin_ticker_map WHERE isin = ?", (identifier,)
-                )
-            else:
-                cursor.execute(
-                    "DELETE FROM isin_ticker_map WHERE ticker = ?", (ticker,)
-                )
-            deletion_counts["isin_ticker_map"] = cursor.rowcount
-
-            # Delete from tickers
-            if is_isin:
-                cursor.execute("DELETE FROM tickers WHERE isin = ?", (identifier,))
-            else:
-                cursor.execute("DELETE FROM tickers WHERE ticker = ?", (ticker,))
-            deletion_counts["tickers"] = cursor.rowcount
-
-            conn.commit()
-            return deletion_counts
-
-    def get_last_history_date(self, ticker: str) -> Optional[datetime]:
-        """
-        Get the most recent date in history for a given ticker.
+        Get the most recent date in history for a given isin.
         
         Args:
-            ticker: The ticker symbol to check
+            isin: The isin symbol to check
             
         Returns:
             datetime: The most recent date in history, or None if no history exists
@@ -470,9 +393,9 @@ class DatabaseManager:
                 """
                 SELECT MAX(date) 
                 FROM history 
-                WHERE ticker = ?
+                WHERE isin = ?
                 """, 
-                (ticker,)
+                (isin,)
             )
             result = cursor.fetchone()
             if result and result[0]:
@@ -482,102 +405,130 @@ class DatabaseManager:
     def update_isin_validation(
         self, 
         isin: str, 
-        ticker: str, 
+        ric: str, 
         is_valid: bool, 
         message: str,
         yf_short_name: str = None,
         yf_long_name: str = None
     ):
-        """Update the validation status for an ISIN-ticker pair."""
+        """Update the validation status for an ISIN-ric pair."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 """
                 INSERT OR REPLACE INTO isin_validations 
-                (isin, ticker, is_valid, validation_message, yf_short_name, yf_long_name, last_validated)
+                (isin, ric, is_valid, validation_message, yf_short_name, yf_long_name, last_validated)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (isin, ticker, is_valid, message, yf_short_name, yf_long_name, datetime.now())
+                (isin, ric, is_valid, message, yf_short_name, yf_long_name, datetime.now())
             )
             conn.commit()
 
-    def get_validation_status(self, isin: str = None, ticker: str = None) -> pd.DataFrame:
-        """Get validation status for all or specific ISIN-ticker pairs."""
-        with self.get_connection() as conn:
-            query = """
-                SELECT 
-                    v.isin,
-                    v.ticker,
-                    v.is_valid,
-                    v.validation_message,
-                    v.yf_short_name,
-                    v.yf_long_name,
-                    v.last_validated,
-                    t.name as asset_name
-                FROM isin_validations v
-                JOIN tickers t ON v.isin = t.isin
-            """
-            params = []
-            
-            if isin:
-                query += " WHERE v.isin = ?"
-                params.append(isin)
-            elif ticker:
-                query += " WHERE v.ticker = ?"
-                params.append(ticker)
-                
-            query += " ORDER BY v.last_validated DESC"
-            
-            return pd.read_sql_query(query, conn, params=params)
-
-    def load_isin_mapping(self, mapping_df: pd.DataFrame):
+    def update_history_metadata(self, isin: str, metadata: dict, sector: Optional[str] = None):
         """
-        Load ISIN-Ticker mapping from DataFrame into database.
+        Update history metadata for a given ISIN.
         
         Args:
-            mapping_df: DataFrame with columns [Name, ISIN, RIC, ...other metadata]
+            isin: ISIN code
+            metadata: Dictionary containing history metadata from yfinance
+            sector: Optional sector information from ticker.info
         """
         with self.get_connection() as conn:
-            # Prepare main mapping data
-            main_mapping = mapping_df[['Name', 'ISIN', 'RIC']].copy()
-            main_mapping.columns = ['name', 'isin', 'ticker']
-            main_mapping['last_updated'] = datetime.now()
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT OR REPLACE INTO history_metadata (
+                    isin,
+                    currency,
+                    symbol,
+                    exchange_name,
+                    full_exchange_name,
+                    instrument_type,
+                    gmt_offset,
+                    timezone,
+                    exchange_timezone_name,
+                    long_name,
+                    short_name,
+                    sector,
+                    last_updated
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                isin,
+                metadata.get('currency'),
+                metadata.get('symbol'),
+                metadata.get('exchangeName'),
+                metadata.get('fullExchangeName'),
+                metadata.get('instrumentType'),
+                metadata.get('gmtoffset'),
+                metadata.get('timezone'),
+                metadata.get('exchangeTimezoneName'),
+                metadata.get('longName'),
+                metadata.get('shortName'),
+                sector,
+                datetime.now()
+            ))
+            conn.commit()
 
-            # Prepare metadata
-            metadata = mapping_df[[
-                'ISIN', 'Lipper Classification Scheme', 'Instrument Type',
-                'Domicile', 'Country Registered for Sale', 'Currency',
-                'Exchange', 'Exchange iNAV'
-            ]].copy()
-            metadata.columns = [
-                'isin', 'lipper_classification', 'instrument_type',
-                'domicile', 'countries_registered', 'currency',
-                'exchange', 'exchange_inav'
-            ]
-            metadata['last_updated'] = datetime.now()
-
-            # Insert data
-            main_mapping.to_sql('isin_ticker_mapping', conn, if_exists='replace', index=False)
-            metadata.to_sql('isin_metadata', conn, if_exists='replace', index=False)
-
-    def get_isin_mapping_stats(self) -> dict:
-        """Get statistics about the ISIN mapping tables."""
+    def get_history_metadata(self, isin: str) -> Optional[dict]:
+        """
+        Get history metadata for a given ISIN.
+        
+        Args:
+            isin: ISIN code
+        
+        Returns:
+            dict: History metadata if found, None otherwise
+        """
         with self.get_connection() as conn:
             cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM history_metadata WHERE isin = ?",
+                (isin,)
+            )
+            columns = [description[0] for description in cursor.description]
+            result = cursor.fetchone()
             
-            # Get counts
-            cursor.execute("SELECT COUNT(*) FROM isin_ticker_mapping")
-            mapping_count = cursor.fetchone()[0]
+            if result:
+                return dict(zip(columns, result))
+            return None
+
+    def get_isin_mapping_with_metadata(self) -> pd.DataFrame:
+        """
+        Get a DataFrame containing ISIN-RIC mapping joined with metadata.
+        
+        Returns:
+            pd.DataFrame: Combined mapping and metadata information, indexed by ISIN
+        """
+        with self.get_connection() as conn:
+            query = """
+            SELECT 
+                m.isin,
+                m.ric,
+                meta.currency,
+                meta.symbol,
+                meta.exchange_name,
+                meta.full_exchange_name,
+                meta.instrument_type,
+                meta.gmt_offset,
+                meta.timezone,
+                meta.exchange_timezone_name,
+                meta.long_name,
+                meta.short_name,
+                meta.sector,
+                meta.last_updated as metadata_updated
+            FROM isin_ric_mapping m
+            LEFT JOIN history_metadata meta ON m.isin = meta.isin
+            """
             
-            cursor.execute("SELECT COUNT(*) FROM isin_metadata")
-            metadata_count = cursor.fetchone()[0]
-            
-            # Get last update time
-            cursor.execute("SELECT MAX(last_updated) FROM isin_ticker_mapping")
-            last_updated = cursor.fetchone()[0]
-            
-            return {
-                'mapping_count': mapping_count,
-                'metadata_count': metadata_count,
-                'last_updated': last_updated
-            }
+            try:
+                df = pd.read_sql_query(
+                    query, 
+                    conn,
+                    index_col='isin',
+                    parse_dates=['mapping_updated', 'metadata_updated']
+                )
+                
+                return df.sort_index()
+                
+            except Exception as e:
+                logger.error(f"Error getting mapping with metadata: {e}")
+                raise ValueError(f"Failed to retrieve mapping data: {str(e)}")

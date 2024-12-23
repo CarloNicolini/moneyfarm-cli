@@ -5,30 +5,14 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "eikon>=1.1.16",
-    "elemental>=0.4.0",
     "investpy>=1.0.8",
-    "ipywidgets>=8.1.5",
-    "jupyterlab>=4.2.5",
-    "matplotlib>=3.9.2",
-    "moneyfarm-etf",
     "more-itertools>=10.5.0",
-    "numpy>=2.1.2",
-    "openai>=1.51.2",
     "openpyxl>=3.1.5",
     "pandas>=2.2.3",
-    "plotly>=5.24.1",
-    "polars>=1.9.0",
-    "pyrate-limiter>=2.10.0",
-    "refinitiv-dataplatform>=1.0.0a21",
-    "requests-cache>=1.2.1",
-    "requests-ratelimiter>=0.7.0",
-    "rich>=13.9.2",
-    "selenium>=4.25.0",
-    "skfolio>=0.4.2",
-    "thefuzz>=0.22.1",
+    "rich>=13.9.4",
+    "skfolio>=0.6.0",
     "typer>=0.15.1",
-    "yfinance>=0.2.44",
+    "yfinance>=0.2.51",
 ]
 
 [tool.uv]
@@ -37,5 +21,13 @@ package = true
 [tool.uv.sources]
 moneyfarm-etf = { workspace = true }
 
+[dependency-groups]
+dev = [
+    "ipykernel>=6.29.5",
+    "jupyterlab>=4.3.4",
+    "matplotlib>=3.10.0",
+]
+
 [project.scripts]
 moneyfarm-cli="moneyfarm.cli:app"
+
