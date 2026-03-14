@@ -13,44 +13,59 @@ class PortfolioAnalyzer:
     def __init__(self, db_manager: DatabaseManager):
         self.db_manager = db_manager
         
-    def get_asset_returns(
+    def get_asset_prices(
         self, 
         isin: str, 
         start_date: Optional[datetime] = None, 
         end_date: Optional[datetime] = None
     ) -> pd.DataFrame:
-        """Get asset returns for a given ISIN and date range."""
+        """
+        Get asset returns for a given ISIN and date range.
+        """
+        if isinstance(isin,str):
+            isin = tuple([isin])
+        if isinstance(isin,list):
+            isin = tuple(set(isin))
+
         with self.db_manager.get_connection() as conn:
-            query = """
-            SELECT date, close
+            date_filter = ""
+            if start_date is not None:
+                date_filter += "AND date >= {start_date}"
+            if end_date is not None:
+                date_filter += "AND date <= {end_date}"
+
+            query = f"""
+            SELECT date, isin, close
             FROM history
-            WHERE isin = ?
+            WHERE isin IN {isin}
+            {date_filter}
             ORDER BY date
             """
-            
-            df = pd.read_sql_query(
+            df_close_prices = pd.read_sql_query(
                 query,
                 conn,
-                params=(isin,),
                 parse_dates=['date'],
                 index_col='date'
             )
+            df_close_prices = df_close_prices.pivot_table(values="close",index="date",columns="isin")
             
-        if df.empty:
-            raise ValueError("No price history found for this ISIN")
+        if df_close_prices.empty:
+            raise ValueError("No price history found for these ISINs")
             
-        # Apply date filters if specified
-        if start_date:
-            df = df[df.index >= start_date]
-        if end_date:
-            df = df[df.index <= end_date]
-            
-        if df.empty:
+        if df_close_prices.empty:
             raise ValueError("No data available for the specified date range")
             
         # Calculate returns
-        returns = df.pct_change().dropna()
-        return returns
+        return df_close_prices
+        
+
+    def get_asset_returns(
+            self, 
+            isin: str, 
+            start_date: Optional[datetime] = None, 
+            end_date: Optional[datetime] = None
+        ) -> pd.DataFrame:
+            return self.get_asset_prices(isin,start_date,end_date).pct_change(fill_method=None).dropna()
 
     def create_asset_info_panel(self, metadata: dict) -> Panel:
         """Create panel with asset information."""
@@ -111,7 +126,7 @@ class PortfolioAnalyzer:
             raise ValueError(f"No metadata found for ISIN: {isin}")
             
         # Get returns
-        returns = self.get_asset_returns(isin, start_date, end_date)
+        returns = self.get_asset_prices(isin, start_date, end_date)
         
         # Create portfolio
         portfolio = Portfolio(X=returns, weights=[1.0])
@@ -122,3 +137,47 @@ class PortfolioAnalyzer:
         metrics_panel = self.create_metrics_panel(portfolio)
         
         return info_panel, date_panel, metrics_panel 
+    
+    def get_current_shares_series(self, portfolio_id: str) -> pd.Series:
+        """
+        Retrieve current number of shares for each ISIN in the portfolio.
+        """
+        with self.db_manager.get_connection() as conn:
+            query = """
+            SELECT isin, shares
+            FROM portfolios
+            WHERE portfolio_id = ?
+            """
+            shares_series = pd.read_sql_query(query, conn, params=(portfolio_id,))
+            shares_series = shares_series.groupby("isin")["shares"].sum()
+        
+        if shares_series.empty:
+            raise ValueError("No shares found for this portfolio ID")
+        
+        return shares_series
+    
+    def get_latest_prices(self, isins: list) -> pd.DataFrame:
+        """Fetch the latest available prices for the given ISINs."""
+        with self.db_manager.get_connection() as conn:
+            query = """
+            SELECT isin, close
+            FROM history
+            WHERE isin IN ({})
+            AND date = (SELECT MAX(date) FROM history WHERE isin = history.isin)
+            """.format(','.join('?' for _ in isins))
+            df = pd.read_sql_query(query, conn, params=isins)
+        
+        if df.empty:
+            raise ValueError("No latest prices found for the given ISINs")
+        return df
+
+
+    def prepare_allocation_data(self, portfolio_id: str, start_date=None, end_date=None) -> pd.DataFrame:
+        """
+        Prepare data for cash allocation
+        """
+        shares_series = self.get_current_shares_series(portfolio_id)
+        prices_df = self.get_asset_prices(isin=shares_series.index.to_list(),start_date=start_date,end_date=end_date)
+        if shares_series.shape[0] != prices_df.shape[1]:
+            raise ValueError("Inconsistent data")
+        return shares_series, prices_df

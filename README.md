@@ -25,3 +25,43 @@
 [rtd-link]:                 https://moneyfarm.readthedocs.io/en/latest/?badge=latest
 
 <!-- prettier-ignore-end -->
+
+## Textual TUI
+
+This project includes a minimal Bloomberg-like TUI built with [Textual](https://textual.textualize.io/).
+
+### Run
+
+1. Set your Alpha Vantage API key:
+
+```bash
+export ALPHAVANTAGE_API_KEY=your_key_here
+```
+
+2. Launch the TUI:
+
+```bash
+uv run moneyfarm-tui
+```
+
+or
+
+```bash
+python -m moneyfarm.tui.main
+```
+
+### Features
+
+- Search by ticker or ISIN (ISIN via symbol search) and fetch equities.
+- Fetch FX series with pairs like `EUR/USD`.
+- Choose frequency: Intraday, Daily, Weekly, Monthly.
+- Optional date range filtering.
+
+### Tests
+
+Activate your environment and run tests:
+
+```bash
+source .venv/bin/activate
+pytest -q
+```

@@ -1,4 +1,5 @@
 from datetime import datetime
+import re
 import sqlite3
 import pandas as pd
 from contextlib import contextmanager
@@ -171,7 +172,7 @@ class DatabaseManager:
                     
             # Check for duplicates in ISIN (primary key)
             if df['ISIN'].duplicated().any():
-                return False, "Duplicate ISIN values found"
+                return False, f"Duplicate ISIN values found: {df['ISIN'].value_counts().head(20)}"
                 
             return True, f"Valid mapping file with {len(df)} entries"
             
@@ -329,13 +330,10 @@ class DatabaseManager:
         """Cache ISIN to ric mapping."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
+            # Table may have only (isin, ric) if created via load_isin_mapping
             cursor.execute(
-                """
-                INSERT OR REPLACE INTO isin_ric_mapping
-                (isin, ric, last_updated)
-                VALUES (?, ?, ?)
-            """,
-                (isin, ric, datetime.now()),
+                "INSERT OR REPLACE INTO isin_ric_mapping (isin, ric) VALUES (?, ?)",
+                (isin, ric),
             )
             conn.commit()
 
@@ -375,6 +373,14 @@ class DatabaseManager:
             wide_df = df.pivot(index="date", columns="isin", values=columns)
 
             return wide_df
+
+    def get_existing_isin(self) -> tuple[list[str],str]:
+        with self.get_connection() as conn:
+            query = f"""
+            SELECT DISTINCT(isin) as isin FROM history
+            """
+            df = pd.read_sql_query(query, conn)
+            return df["isin"].tolist(), "existing isins"
 
 
     def get_last_history_date(self, isin: str) -> Optional[datetime]:
@@ -532,3 +538,189 @@ class DatabaseManager:
             except Exception as e:
                 logger.error(f"Error getting mapping with metadata: {e}")
                 raise ValueError(f"Failed to retrieve mapping data: {str(e)}")
+
+    def _get_assets_df(self, isins: list[str] | None = None) -> pd.DataFrame:
+        """Base DataFrame: isin_ric_mapping joined with history_metadata."""
+        with self.get_connection() as conn:
+            query = """
+            SELECT
+                m.isin,
+                m.ric,
+                hm.currency,
+                hm.symbol,
+                hm.exchange_name,
+                hm.full_exchange_name,
+                hm.instrument_type,
+                hm.long_name,
+                hm.short_name,
+                hm.sector
+            FROM isin_ric_mapping m
+            LEFT JOIN history_metadata hm ON m.isin = hm.isin
+            """
+            if isins:
+                placeholders = ",".join("?" * len(isins))
+                query += f" WHERE m.isin IN ({placeholders})"
+                df = pd.read_sql_query(query, conn, params=isins, index_col="isin")
+            else:
+                df = pd.read_sql_query(query, conn, index_col="isin")
+        return df.sort_index()
+
+    @staticmethod
+    def _searchable_string(row: pd.Series) -> str:
+        """Concatenate isin, ric and all metadata into one searchable string."""
+        parts = [str(row.name), str(row.get("ric", ""))]
+        for v in row:
+            if pd.notna(v) and str(v).strip():
+                parts.append(str(v))
+        return " ".join(parts)
+
+    def filter_assets(
+        self,
+        *,
+        pattern: str | None = None,
+        sector: str | None = None,
+        currency: str | None = None,
+        exchange: str | None = None,
+        instrument_type: str | None = None,
+    ) -> pd.DataFrame:
+        """
+        Filter assets by one or more criteria (AND logic).
+        All arguments are optional; omit to skip that filter.
+
+        Args:
+            pattern: Regex on isin + ric + all metadata (case-insensitive).
+            sector: Exact match on sector (case-insensitive).
+            currency: Exact match on currency (case-insensitive).
+            exchange: Substring/regex on exchange_name or full_exchange_name.
+            instrument_type: Exact match on instrument_type (case-insensitive).
+
+        Returns:
+            pd.DataFrame: Matching rows, indexed by ISIN.
+        """
+        df = self._get_assets_df()
+        if df.empty:
+            return df
+
+        if pattern is not None:
+            try:
+                compiled = re.compile(pattern, re.IGNORECASE)
+            except re.error as e:
+                raise ValueError(f"Invalid regex pattern: {e}") from e
+            mask = df.apply(
+                lambda row: bool(compiled.search(self._searchable_string(row))),
+                axis=1,
+            )
+            df = df.loc[mask]
+
+        if sector is not None and not df.empty:
+            df = df[df["sector"].fillna("").str.lower() == sector.lower()]
+
+        if currency is not None and not df.empty:
+            df = df[df["currency"].fillna("").str.lower() == currency.lower()]
+
+        if exchange is not None and not df.empty:
+            try:
+                compiled = re.compile(exchange, re.IGNORECASE)
+            except re.error as e:
+                raise ValueError(f"Invalid exchange regex: {e}") from e
+            ex_cols = ["exchange_name", "full_exchange_name"]
+            match = pd.Series(False, index=df.index)
+            for col in ex_cols:
+                if col in df.columns:
+                    match |= df[col].fillna("").str.contains(compiled, regex=True)
+            df = df.loc[match]
+
+        if instrument_type is not None and not df.empty:
+            df = df[
+                df["instrument_type"].fillna("").str.lower()
+                == instrument_type.lower()
+            ]
+
+        return df.sort_index()
+
+    def filter_assets_by_pattern(self, pattern: str) -> pd.DataFrame:
+        """
+        Filter ISINs and metadata by a regex pattern applied to isin, ric,
+        and all metadata (concatenated into a single string).
+
+        Args:
+            pattern: Regex pattern to match (e.g. r"semiconductors", r"tech").
+
+        Returns:
+            pd.DataFrame: Rows that match. Same as filter_assets(pattern=pattern).
+        """
+        return self.filter_assets(pattern=pattern)
+
+    def list_sectors(self) -> list[str]:
+        """Distinct sector values (sorted), for discovery/autocomplete."""
+        with self.get_connection() as conn:
+            df = pd.read_sql_query(
+                "SELECT DISTINCT sector FROM history_metadata WHERE sector IS NOT NULL AND sector != '' ORDER BY sector",
+                conn,
+            )
+        return df["sector"].tolist()
+
+    def list_currencies(self) -> list[str]:
+        """Distinct currency values (sorted), for discovery/autocomplete."""
+        with self.get_connection() as conn:
+            df = pd.read_sql_query(
+                "SELECT DISTINCT currency FROM history_metadata WHERE currency IS NOT NULL AND currency != '' ORDER BY currency",
+                conn,
+            )
+        return df["currency"].tolist()
+
+    def list_exchanges(self) -> list[str]:
+        """Distinct full_exchange_name values (sorted), for discovery/autocomplete."""
+        with self.get_connection() as conn:
+            df = pd.read_sql_query(
+                """SELECT DISTINCT full_exchange_name FROM history_metadata
+                   WHERE full_exchange_name IS NOT NULL AND full_exchange_name != ''
+                   ORDER BY full_exchange_name""",
+                conn,
+            )
+        return df["full_exchange_name"].tolist()
+
+    def list_instrument_types(self) -> list[str]:
+        """Distinct instrument_type values (sorted), for discovery/autocomplete."""
+        with self.get_connection() as conn:
+            df = pd.read_sql_query(
+                """SELECT DISTINCT instrument_type FROM history_metadata
+                   WHERE instrument_type IS NOT NULL AND instrument_type != ''
+                   ORDER BY instrument_type""",
+                conn,
+            )
+        return df["instrument_type"].tolist()
+
+    def get_assets_by_isins(self, isins: list[str]) -> pd.DataFrame:
+        """Return metadata DataFrame for the given ISINs only."""
+        if not isins:
+            return pd.DataFrame()
+        return self._get_assets_df(isins=isins)
+
+    def filter_assets_with_history(
+        self,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> pd.DataFrame:
+        """
+        Return assets that have at least one history row in the given date range.
+        Dates in YYYY-MM-DD format. Omit both to include all assets with any history.
+        """
+        with self.get_connection() as conn:
+            conditions = []
+            params: list[str] = []
+            if start_date:
+                conditions.append("date >= ?")
+                params.append(start_date)
+            if end_date:
+                conditions.append("date <= ?")
+                params.append(end_date)
+            where = " WHERE " + " AND ".join(conditions) if conditions else ""
+            query = f"SELECT DISTINCT isin FROM history{where}"
+            df_isins = pd.read_sql_query(
+                query, conn, params=params if params else None
+            )
+        isins = df_isins["isin"].tolist()
+        if not isins:
+            return pd.DataFrame()
+        return self._get_assets_df(isins=isins)

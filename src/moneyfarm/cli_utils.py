@@ -16,12 +16,12 @@ def parse_isin_input(isin_input: str) -> Tuple[List[str], str]:
     """
     # Check if it's a file path
     path = Path(isin_input)
-    if path.exists() and path.suffix.lower() in [".csv", ".xlsx", ".xls"]:
+    if path.exists() and path.suffix.lower() in [".csv", ".xlsx", ".xls",".txt"]:
         return load_isins_from_file(path)
 
     # Check if it's a comma-separated list
     if "," in isin_input:
-        isins = [isin.strip() for isin in isin_input.split(",") if isin.strip()]
+        isins = list(set([isin.strip() for isin in isin_input.split(",") if isin.strip()]))
         return isins, "comma-separated list"
 
     # Single ISIN
@@ -39,6 +39,8 @@ def load_isins_from_file(file_path: Path) -> Tuple[List[str], str]:
         # Read the file
         if file_path.suffix.lower() == ".csv":
             df = pd.read_csv(file_path)
+        elif file_path.suffix.lower() == ".txt":
+            df = pd.Series(file_path.read_text().split(),name="ISIN").to_frame()
         else:
             df = pd.read_excel(file_path)
 
