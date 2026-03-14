@@ -1,4 +1,4 @@
-"""Tests for DatabaseManager, including filter_assets_by_pattern."""
+"""Tests for DatabaseManager, including filter_assets_by_pattern, schema, and round-trip."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from moneyfarm.database import DatabaseManager
+from moneyfarm.data_providers.base import normalize_history_df
 
 
 @pytest.fixture
@@ -168,3 +169,89 @@ def test_filter_assets_with_history(db: DatabaseManager, tmp_path: Path) -> None
     assert len(result_range) == 1
     result_empty = db.filter_assets_with_history(start_date="2020-01-01", end_date="2020-12-31")
     assert len(result_empty) == 0
+
+
+def test_sqlite_schema_tables_exist(tmp_path: Path) -> None:
+    """Fresh DatabaseManager creates isin_ric_mapping, history_metadata, history tables."""
+    db_path = str(tmp_path / "schema_test.sqlite")
+    db = DatabaseManager(db_path)
+    with db.get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('isin_ric_mapping', 'history_metadata', 'history')"
+        )
+        tables = {row[0] for row in cur.fetchall()}
+    assert "isin_ric_mapping" in tables
+    assert "history_metadata" in tables
+    assert "history" in tables
+
+
+def test_sqlite_history_columns(tmp_path: Path) -> None:
+    """history table has expected columns for normalized schema."""
+    db_path = str(tmp_path / "cols_test.sqlite")
+    db = DatabaseManager(db_path)
+    with db.get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute("PRAGMA table_info(history)")
+        columns = {row[1] for row in cur.fetchall()}
+    expected = {"isin", "date", "open", "high", "low", "close", "volume", "adj_close", "dividends", "stock_splits", "capital_gains"}
+    assert expected.issubset(columns), f"missing columns: {expected - columns}"
+
+
+def test_update_history_roundtrip(tmp_path: Path) -> None:
+    """DataFrame in normalized schema written by update_history is read back correctly."""
+    db_path = str(tmp_path / "roundtrip.sqlite")
+    db = DatabaseManager(db_path)
+    db.cache_ric("IE00B4L5Y983", "SPY")
+    rows = [
+        {
+            "Date": datetime(2024, 6, 1),
+            "Open": 100.0,
+            "High": 102.0,
+            "Low": 99.0,
+            "Close": 101.0,
+            "Volume": 1_000_000,
+            "Adj Close": 101.0,
+            "Dividends": 0.0,
+            "Stock Splits": 0.0,
+            "Capital Gains": 0.5,
+        }
+    ]
+    df = pd.DataFrame(rows)
+    df = normalize_history_df(df)
+    db.update_history("IE00B4L5Y983", df)
+    with db.get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT date, open, high, low, close, volume, adj_close, dividends, stock_splits, capital_gains FROM history WHERE isin = ?",
+            ("IE00B4L5Y983",),
+        )
+        row = cur.fetchone()
+    assert row is not None
+    assert row[0] == "2024-06-01"
+    assert row[1] == 100.0 and row[2] == 102.0 and row[3] == 99.0 and row[4] == 101.0
+    assert row[5] == 1_000_000 and row[6] == 101.0
+    assert row[7] == 0.0 and row[8] == 0.0 and row[9] == 0.5
+
+
+def test_update_history_metadata_roundtrip(tmp_path: Path) -> None:
+    """update_history_metadata then get_history_metadata returns matching data."""
+    db_path = str(tmp_path / "meta_roundtrip.sqlite")
+    db = DatabaseManager(db_path)
+    db.cache_ric("IE00B4L5Y983", "SPY")
+    meta = {
+        "currency": "USD",
+        "symbol": "SPY",
+        "exchangeName": "NYQ",
+        "fullExchangeName": "NYSE",
+        "instrumentType": "ETF",
+        "longName": "SPDR S&P 500",
+        "shortName": "SPDR S&P 500",
+    }
+    db.update_history_metadata("IE00B4L5Y983", meta, sector="Technology")
+    out = db.get_history_metadata("IE00B4L5Y983")
+    assert out is not None
+    assert out["currency"] == "USD"
+    assert out["symbol"] == "SPY"
+    assert out["short_name"] == "SPDR S&P 500"
+    assert out["sector"] == "Technology"

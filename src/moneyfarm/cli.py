@@ -16,7 +16,8 @@ from rich.table import Table
 
 from .cli_utils import parse_isin_input, validate_isins
 from .database import DatabaseManager
-from .finance import YahooFinanceManager
+from .finance import HistoryManager
+from .data_providers import YahooDataProvider, LSEGDataProvider
 from .portfolio import PortfolioAnalyzer
 from .combinatorial import allocate_cash
 
@@ -90,6 +91,25 @@ def init_database(
         raise typer.Exit(1)
 
 
+def _default_provider() -> str:
+    """Default data source: LSEG if available, else Yahoo."""
+    return "lseg" if LSEGDataProvider is not None else "yahoo"
+
+
+def _get_provider(name: str):
+    """Return DataProvider for 'yahoo' or 'lseg'."""
+    if name == "yahoo":
+        return YahooDataProvider()
+    if name == "lseg":
+        if LSEGDataProvider is None:
+            raise ValueError(
+                "LSEG provider requires the lseg-data package. "
+                "Install with: uv sync -G lseg (or pip install lseg-data)"
+            )
+        return LSEGDataProvider()
+    raise ValueError(f"Unknown provider: {name}. Use 'yahoo' or 'lseg'.")
+
+
 @app.command()
 def update_history(
     isin_input: str | None = typer.Option(
@@ -107,6 +127,11 @@ def update_history(
     db_path: str = typer.Option("moneyfarm.sqlite", help="Path to SQLite database"),
     mapping_file: str = typer.Option(
         DEFAULT_MAPPING_FILE, help="Path to ISIN-RIC mapping CSV file"
+    ),
+    provider: str | None = typer.Option(
+        None,
+        "--provider",
+        help="Data source: lseg | yahoo (default: lseg if available, else yahoo)",
     ),
 ):
     """
@@ -158,8 +183,15 @@ def update_history(
 
             console.print("✅ Mapping loaded successfully", style="green")
 
-        # Initialize manager
-        manager = YahooFinanceManager(db_manager)
+        # Resolve provider: default is LSEG when available, else Yahoo
+        resolved = (provider or _default_provider()).strip().lower()
+        try:
+            data_provider = _get_provider(resolved)
+        except ValueError as e:
+            console.print(f"❌ {e}", style="red")
+            raise typer.Exit(1)
+        manager = HistoryManager(db_manager, data_provider)
+        console.print(f"📡 Data source: {resolved}", style="dim")
 
         # Create progress display
         total_isins = len(valid_isins)
@@ -198,10 +230,25 @@ def update_history(
                         overall_task, description=f"Processing ISIN: {isin} {isin_name}"
                     )
 
-                    # Update the data
-                    periods_updated = manager.update_isin_data(
-                        isin, start_date, end_date
-                    )
+                    # Update the data (fallback to Yahoo if LSEG fails)
+                    try:
+                        periods_updated = manager.update_isin_data(
+                            isin, start_date, end_date
+                        )
+                    except Exception as e:
+                        if resolved == "lseg":
+                            progress.console.print(
+                                f"⚠️  LSEG failed for {isin}, falling back to Yahoo: {e}",
+                                style="yellow",
+                            )
+                            fallback_manager = HistoryManager(
+                                db_manager, YahooDataProvider()
+                            )
+                            periods_updated = fallback_manager.update_isin_data(
+                                isin, start_date, end_date
+                            )
+                        else:
+                            raise
                     total_periods += periods_updated
                     successful += 1
 
